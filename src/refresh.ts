@@ -1,5 +1,5 @@
 import { HostRequestError } from "@openchamber/sdk";
-import { parseAccountCredit, type AutoTopUp } from "./account.ts";
+import { autoTopUpFrom, parseAccountCredit, paymentMethodsPath, type AccountCredit, type AutoTopUp } from "./account.ts";
 
 export type ViewState =
   | { kind: "disconnected" }
@@ -98,17 +98,24 @@ export class CreditRefresh {
     const generation = this.generation;
     this.inFlight = true;
     this.setState({ kind: "loading", previous: this.credit, lastSuccess: this.lastSuccess });
-    void this.host.request({ method: "GET", path: "/api/v0/users/current/" }).then((result) => {
+    void this.host.request({ method: "GET", path: "/api/v0/users/current/" }).then(async (result) => {
       if (generation !== this.generation) return;
       if (result.status === 401 || result.status === 403) {
         this.setState({ kind: "invalid", previous: this.credit, lastSuccess: this.lastSuccess });
       } else if (result.status < 200 || result.status >= 300) {
         this.setState({ kind: "unavailable", previous: this.credit, lastSuccess: this.lastSuccess });
       } else {
-        const parsed = parseAccountCredit(result.body);
-        this.credit = parsed.credit;
+        const account = parseAccountCredit(result.body);
+        const paymentMethods = await this.readPaymentMethods(account);
+        if (generation !== this.generation) return;
+        this.credit = account.credit;
         this.lastSuccess = this.clock();
-        this.setState({ kind: "success", credit: parsed.credit, lastSuccess: this.lastSuccess, autoTopUp: parsed.autoTopUp });
+        this.setState({
+          kind: "success",
+          credit: account.credit,
+          lastSuccess: this.lastSuccess,
+          autoTopUp: autoTopUpFrom(account, paymentMethods),
+        });
       }
     }).catch((error: unknown) => {
       if (generation !== this.generation) return;
@@ -133,6 +140,22 @@ export class CreditRefresh {
     this.generation++;
     this.connected = false;
     this.stopTimer();
+  }
+
+  /**
+   * Optional read after the account. Any failure, rejection or timeout leaves the
+   * result unknown so credit still shows; the body is used only by autoTopUpFrom and is
+   * never logged, stored or emitted.
+   */
+  private async readPaymentMethods(account: AccountCredit): Promise<string | undefined> {
+    const path = paymentMethodsPath(account);
+    if (path === undefined) return undefined;
+    try {
+      const result = await this.host.request({ method: "GET", path });
+      return result.status >= 200 && result.status < 300 ? result.body : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private syncTimer(): void {

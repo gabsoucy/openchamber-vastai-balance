@@ -9,12 +9,14 @@ function harness() {
   let maximum = 0;
   const requests: Array<(value: { status: number; body: string }) => void> = [];
   const rejectors: Array<(error: unknown) => void> = [];
+  const paths: string[] = [];
   let timerCallback: (() => void) | undefined;
   let timerCount = 0;
   const states: ViewState[] = [];
-  const controller = new CreditRefresh({ request: () => new Promise((resolve, reject) => {
+  const controller = new CreditRefresh({ request: (request) => new Promise((resolve, reject) => {
     active++;
     maximum = Math.max(maximum, active);
+    paths.push(request.path);
     requests.push((value) => { active--; resolve(value); });
     rejectors.push((error) => { active--; reject(error); });
   }) }, (state) => states.push(state), () => 1234, {
@@ -23,7 +25,7 @@ function harness() {
     cancel: () => { timerCount--; timerCallback = undefined; },
   });
   return {
-    controller, states, requests,
+    controller, states, requests, paths,
     visibility(value: boolean) { visible = value; controller.visibilityChanged(); },
     tick() { timerCallback?.(); },
     get active() { return active; }, get maximum() { return maximum; }, get timerCount() { return timerCount; },
@@ -32,7 +34,7 @@ function harness() {
   };
 }
 
-const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 test("initial state is disconnected before the host connection snapshot arrives", () => {
   const h = harness();
@@ -165,4 +167,64 @@ test("obsolete DISCONNECTED rejections after account switch, hide, or dispose ca
   disposed.controller.dispose();
   disposed.reject(new HostRequestError("DISCONNECTED", "Not connected.")); await flush();
   assert.notEqual(disposed.states.at(-1)?.kind, "invalid");
+});
+
+test("reads payment methods after the account and emits one success", async () => {
+  const h = harness();
+  h.controller.connection(true, "user-a");
+  assert.deepEqual(h.paths, ["/api/v0/users/current/"]);
+  h.finish('{"credit":5,"id":7}'); await flush();
+  assert.deepEqual(h.paths, ["/api/v0/users/current/", "/api/v0/users/7/payment-methods/"]);
+  assert.notEqual(h.states.at(-1)?.kind, "success");
+  h.finish('[{"is_primary":true,"verified":1}]'); await flush();
+  assert.deepEqual(h.states.at(-1), { kind: "success", credit: 5, lastSuccess: 1234, autoTopUp: { kind: "on" } });
+  assert.equal(h.maximum, 1);
+});
+
+test("a rejected payment-methods read hides only the top-up line", async () => {
+  for (const status of [401, 403]) {
+    const h = harness();
+    h.controller.connection(true, "user-a");
+    h.finish('{"credit":5,"id":7}'); await flush();
+    h.finish("", status); await flush();
+    assert.deepEqual(h.states.at(-1), { kind: "success", credit: 5, lastSuccess: 1234, autoTopUp: { kind: "unknown" } });
+    h.controller.refresh();
+    assert.equal(h.active, 1);
+  }
+});
+
+test("a rejected or disconnected payment-methods read still shows credit", async () => {
+  for (const error of [new Error("network unavailable"), new HostRequestError("DISCONNECTED", "Not connected.")]) {
+    const h = harness();
+    h.controller.connection(true, "user-a");
+    h.finish('{"credit":5,"id":7}'); await flush();
+    h.reject(error); await flush();
+    assert.deepEqual(h.states.at(-1), { kind: "success", credit: 5, lastSuccess: 1234, autoTopUp: { kind: "unknown" } });
+    assert.notEqual(h.states.at(-1)?.kind, "invalid");
+    h.controller.refresh();
+    assert.equal(h.active, 1);
+  }
+});
+
+test("billing failure skips payment methods and shows off", async () => {
+  const h = harness();
+  h.controller.connection(true, "user-a");
+  h.finish('{"credit":5,"id":7,"billing_failed":true}'); await flush();
+  assert.deepEqual(h.paths, ["/api/v0/users/current/"]);
+  assert.deepEqual(h.states.at(-1), { kind: "success", credit: 5, lastSuccess: 1234, autoTopUp: { kind: "off" } });
+});
+
+test("an account switch ignores the late payment-methods result and completes the new account", async () => {
+  const h = harness();
+  h.controller.connection(true, "user-a");
+  h.finish('{"credit":5,"id":7}'); await flush();
+  assert.equal(h.paths.length, 2);
+  h.controller.connection(true, "user-b");
+  assert.equal(h.states.at(-1)?.kind, "loading");
+  h.finish('[{"is_primary":true,"verified":1}]', 200, 1); await flush();
+  assert.notEqual(h.states.at(-1)?.kind, "success");
+  assert.equal(h.paths.at(-1), "/api/v0/users/current/");
+  h.finish('{"credit":8,"id":9}'); await flush();
+  h.finish('[{"is_primary":true,"verified":0}]'); await flush();
+  assert.deepEqual(h.states.at(-1), { kind: "success", credit: 8, lastSuccess: 1234, autoTopUp: { kind: "off" } });
 });
