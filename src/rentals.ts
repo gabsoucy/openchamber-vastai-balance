@@ -1,3 +1,5 @@
+import type { HostClient } from "@openchamber/sdk";
+
 export type GpuModel = { name: string; gpus: number; dollarsPerHour: number };
 
 export type Rentals = {
@@ -21,20 +23,78 @@ export class RentalsResponseError extends Error {
 const finite = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
-export function parseRentals(body: string): Rentals {
+const PAGE_SIZE = 25;
+const MAX_PAGES = 100;
+const COLUMNS = JSON.stringify(["id", "actual_status", "num_gpus", "gpu_name", "dph_total"]);
+// Vast rate-limits this endpoint per identity at a one-second minimum interval.
+const NEXT_PAGE_DELAY_MS = 1_100;
+
+function readPage(body: string) {
   let payload: unknown;
   try {
     payload = JSON.parse(body);
   } catch {
     throw new RentalsResponseError("Vast.ai returned an unreadable instances response.");
   }
-  const instances = payload && typeof payload === "object" ? (payload as Record<string, unknown>).instances : undefined;
-  if (!Array.isArray(instances)) throw new RentalsResponseError("Vast.ai returned an invalid instances response.");
+  const page = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
+  const { instances, instances_found, total_instances, next_token } = page;
+  if (page.success !== true || !Array.isArray(instances) || instances.length > PAGE_SIZE ||
+      instances_found !== instances.length || typeof total_instances !== "number" ||
+      !Number.isSafeInteger(total_instances) || total_instances < 0 ||
+      (next_token !== null && (typeof next_token !== "string" || !next_token || instances.length === 0))) {
+    throw new RentalsResponseError("Vast.ai returned an invalid instances page.");
+  }
+  return { instances: instances as unknown[], total: total_instances, next: next_token };
+}
 
+/** Read every page or fail without returning a partial burn rate. */
+export async function fetchRentals(host: Pick<HostClient, "request">, current: () => boolean): Promise<Rentals> {
+  const rows: unknown[] = [];
+  const ids = new Set<number>();
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  let expectedTotal: number | undefined;
+  for (let i = 0; i < MAX_PAGES; i++) {
+    if (!current()) throw new RentalsResponseError("Rentals refresh cancelled.");
+    const query: Record<string, string> = { limit: String(PAGE_SIZE), select_cols: COLUMNS };
+    if (cursor !== null) {
+      await new Promise<void>((resolve) => setTimeout(resolve, NEXT_PAGE_DELAY_MS));
+      if (!current()) throw new RentalsResponseError("Rentals refresh cancelled.");
+      query.after_token = cursor;
+    }
+    const result = await host.request({ method: "GET", path: "/api/v1/instances/", query });
+    if (!current()) throw new RentalsResponseError("Rentals refresh cancelled.");
+    if (result.status < 200 || result.status >= 300) throw new RentalsResponseError(`Vast.ai instances HTTP ${result.status}.`);
+    const { instances, total, next } = readPage(result.body);
+    expectedTotal ??= total;
+    const count = rows.length + instances.length;
+    if (total > MAX_PAGES * PAGE_SIZE || total !== expectedTotal || count > total || (next === null && count !== total)) {
+      throw new RentalsResponseError("Vast.ai returned an incomplete instances list.");
+    }
+    for (const row of instances) {
+      const id = row && typeof row === "object" ? (row as Record<string, unknown>).id : undefined;
+      if (typeof id !== "number" || !Number.isSafeInteger(id) || ids.has(id)) {
+        throw new RentalsResponseError("Vast.ai returned an invalid or repeated instance ID.");
+      }
+      ids.add(id);
+      rows.push(row);
+    }
+    if (next === null) return summarizeRentals(rows);
+    if (cursors.has(next)) throw new RentalsResponseError("Vast.ai repeated an instances cursor.");
+    cursors.add(next);
+    cursor = next;
+  }
+  throw new RentalsResponseError("Vast.ai exceeded the instances page limit.");
+}
+
+export function summarizeRentals(instances: unknown[]): Rentals {
   const rentals: Rentals = { gpus: 0, models: [], dollarsPerHour: 0, stopped: 0 };
   for (const item of instances) {
     if (!item || typeof item !== "object") throw new RentalsResponseError("Vast.ai returned an invalid instance.");
     const instance = item as Record<string, unknown>;
+    if (instance.actual_status !== null && typeof instance.actual_status !== "string") {
+      throw new RentalsResponseError("Vast.ai returned an invalid instance status.");
+    }
     if (instance.actual_status !== "running") {
       rentals.stopped++;
       continue;

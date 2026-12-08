@@ -38,7 +38,7 @@ To update, use **Update** on the extension's card in Settings → Extensions whe
 
 ## Privacy and safety
 
-- **Read-only.** The extension makes three `GET` requests: your account (`/api/v0/users/current/`), your instances (`/api/v0/instances/`) and your payment methods (`/api/v0/users/<id>/payment-methods/`). It can't rent, stop or change anything, and it doesn't touch billing settings.
+- **Read-only.** The extension only makes `GET` requests: your account (`/api/v0/users/current/`), your instances (`/api/v1/instances/`) and your payment methods (`/api/v0/users/<id>/payment-methods/`). Instances come in pages of up to 25, so many instances take one request per page, about a second apart. It can't rent, stop or change anything, and it doesn't touch billing settings.
 - **Payment methods stay private.** The extension receives the payment-methods response but uses only each method's `is_primary` and `verified` flags for the auto-top-up line. It doesn't display, log, store or forward the other fields.
 - **Your key stays in OpenChamber.** OpenChamber stores the key and attaches it to requests itself. The extension's page never sees it.
 - **No tracking, no storage.** Nothing is saved or sent anywhere else, and nothing runs in the background. Requests stop while the section is collapsed or hidden.

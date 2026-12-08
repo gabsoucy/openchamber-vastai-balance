@@ -3,7 +3,7 @@ import { applyHostReady } from "@openchamber/sdk/ui";
 import { CreditRefresh, type ViewState } from "./refresh.ts";
 import { observeAdaptiveHeight } from "./adaptive-height.ts";
 import { statusMetadata } from "./metadata.ts";
-import { gpuSummary, parseRentals, spendSummary, type Rentals } from "./rentals.ts";
+import { fetchRentals, gpuSummary, spendSummary, type Rentals } from "./rentals.ts";
 import { autoTopUpSummary } from "./account.ts";
 
 const host = connectHost();
@@ -27,7 +27,7 @@ const layout = observeAdaptiveHeight(document.querySelector<HTMLElement>("main")
 let rentals: Rentals | undefined;
 let rentalsFailed = false;
 let rentalsGeneration = 0;
-let rentalsInFlight = false;
+let rentalsInFlight: number | undefined;
 let lastCredit: number | undefined;
 
 function renderRentals(): void {
@@ -52,18 +52,18 @@ function clearRentals(): void {
 }
 
 function loadRentals(): void {
-  if (rentalsInFlight) return;
   const generation = rentalsGeneration;
-  rentalsInFlight = true;
-  void host.request({ method: "GET", path: "/api/v0/instances/" }).then((result) => {
+  if (rentalsInFlight === generation) return;
+  rentalsInFlight = generation;
+  const current = () => generation === rentalsGeneration && document.visibilityState === "visible";
+  void fetchRentals(host, current).then((result) => {
     if (generation !== rentalsGeneration) return;
-    if (result.status < 200 || result.status >= 300) throw new Error(`HTTP ${result.status}`);
-    rentals = parseRentals(result.body);
+    rentals = result;
     rentalsFailed = false;
   }).catch(() => {
-    if (generation === rentalsGeneration) rentalsFailed = true;
+    if (current()) rentalsFailed = true;
   }).finally(() => {
-    rentalsInFlight = false;
+    if (rentalsInFlight === generation) rentalsInFlight = undefined;
     if (generation !== rentalsGeneration) return;
     renderRentals();
     layout.measure();
@@ -113,7 +113,10 @@ host.onReady((ctx) => {
   layout.measure();
 });
 host.onConnection(({ connected, account }) => refresh.connection(connected, account));
-document.addEventListener("visibilitychange", () => refresh.visibilityChanged());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") rentalsGeneration++;
+  refresh.visibilityChanged();
+});
 window.addEventListener("resize", layout.measure);
 window.addEventListener("pagehide", () => {
   refresh.dispose();
